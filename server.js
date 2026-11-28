@@ -10,14 +10,6 @@ const { getMessaging } = require("firebase-admin/messaging");
 
 let firebaseApp = null;
 
-const SAFE_FIREBASE_INIT_MESSAGES = new Set([
-  "Service account must be an object.",
-  "Service account object must contain a string \"project_id\" property.",
-  "Service account object must contain a string \"private_key\" property.",
-  "Service account object must contain a string \"client_email\" property.",
-  "Failed to parse private key."
-]);
-
 const CLAIM_NOTIFICATION_TEMPLATES = {
   NEW_CLAIM: {
     expectedStatus: "PENDING",
@@ -59,42 +51,25 @@ function getConfiguredCredentialSource() {
   return null;
 }
 
-function loadServiceAccountFromEnv() {
-  const credentialSource = getConfiguredCredentialSource();
-  if (credentialSource === "FIREBASE_SERVICE_ACCOUNT_JSON") {
-    return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-  }
-  if (credentialSource === "FIREBASE_SERVICE_ACCOUNT_BASE64") {
-    const decoded = Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64, "base64").toString("utf8");
-    const serviceAccount = JSON.parse(decoded);
-    console.info("Firebase Admin credential parsing succeeded for FIREBASE_SERVICE_ACCOUNT_BASE64.");
-    return serviceAccount;
-  }
-  if (credentialSource === "individual Firebase environment variables") {
-    return {
-      projectId: process.env.FIREBASE_PROJECT_ID,
-      clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-      privateKey: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, "\n")
-    };
-  }
-  return null;
+function logRequiredCredentialFields(serviceAccount) {
+  const projectId = serviceAccount?.project_id ?? serviceAccount?.projectId;
+  const clientEmail = serviceAccount?.client_email ?? serviceAccount?.clientEmail;
+  const privateKey = serviceAccount?.private_key ?? serviceAccount?.privateKey;
+
+  console.info("Firebase Admin stage completed: required credential field check.", {
+    project_id: typeof projectId === "string" && Boolean(projectId.trim()),
+    client_email: typeof clientEmail === "string" && Boolean(clientEmail.trim()),
+    private_key: typeof privateKey === "string" && Boolean(privateKey.trim())
+  });
 }
 
-function normalizeAndLogServiceAccount(serviceAccount) {
+function normalizeServiceAccountPrivateKey(serviceAccount) {
   const privateKeyField = typeof serviceAccount?.private_key === "string"
     ? "private_key"
     : typeof serviceAccount?.privateKey === "string"
       ? "privateKey"
       : null;
   const privateKey = privateKeyField ? serviceAccount[privateKeyField] : "";
-
-  console.info("Firebase Admin service-account field check:", {
-    project_id: typeof serviceAccount?.project_id === "string" && Boolean(serviceAccount.project_id.trim()),
-    client_email: typeof serviceAccount?.client_email === "string" && Boolean(serviceAccount.client_email.trim()),
-    private_key: typeof serviceAccount?.private_key === "string" && Boolean(serviceAccount.private_key.trim()),
-    private_key_contains_escaped_newlines: privateKey.includes("\\n"),
-    private_key_contains_newlines: privateKey.includes("\n")
-  });
 
   if (privateKeyField) {
     serviceAccount[privateKeyField] = privateKey.replace(/\\n/g, "\n");
@@ -109,11 +84,8 @@ function getSafeFirebaseInitErrorDetails(error) {
   const code = typeof error?.code === "string" && /^[A-Za-z0-9_./-]{1,120}$/.test(error.code)
     ? error.code
     : "unavailable";
-  const message = SAFE_FIREBASE_INIT_MESSAGES.has(error?.message)
-    ? error.message
-    : "Credential parsing or validation failed.";
 
-  return { name, code, message };
+  return { name, code };
 }
 
 function initFirebaseAdmin() {
@@ -132,21 +104,60 @@ function initFirebaseAdmin() {
   console.info(
     `Firebase Admin credential check: FIREBASE_SERVICE_ACCOUNT_BASE64 is ${hasBase64ServiceAccount ? "set" : "not set"}.`
   );
-  console.info(`Firebase Admin credential source: ${getConfiguredCredentialSource() || "not configured"}.`);
+  const credentialSource = getConfiguredCredentialSource();
+  console.info(`Firebase Admin credential source: ${credentialSource || "not configured"}.`);
 
+  let stage = "credential source selection";
   try {
-    const serviceAccount = normalizeAndLogServiceAccount(loadServiceAccountFromEnv());
+    let serviceAccount = null;
+
+    if (credentialSource === "FIREBASE_SERVICE_ACCOUNT_BASE64") {
+      stage = "Base64 decoding";
+      const decoded = Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64, "base64").toString("utf8");
+      console.info("Firebase Admin stage completed: Base64 decoding.");
+
+      stage = "JSON parsing";
+      serviceAccount = JSON.parse(decoded);
+      console.info("Firebase Admin stage completed: JSON parsing.");
+    } else if (credentialSource === "FIREBASE_SERVICE_ACCOUNT_JSON") {
+      stage = "JSON parsing";
+      serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+      console.info("Firebase Admin stage completed: JSON parsing.");
+    } else if (credentialSource === "individual Firebase environment variables") {
+      serviceAccount = {
+        projectId: process.env.FIREBASE_PROJECT_ID,
+        clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+        privateKey: process.env.FIREBASE_PRIVATE_KEY
+      };
+    }
+
     if (!serviceAccount) {
       console.warn("Firebase Admin credentials not found in environment variables. Claim notifications are disabled until configured.");
       return null;
     }
+
+    stage = "required credential field check";
+    logRequiredCredentialFields(serviceAccount);
+
+    stage = "private key newline normalization";
+    serviceAccount = normalizeServiceAccountPrivateKey(serviceAccount);
+    console.info("Firebase Admin stage completed: private key newline normalization.");
+
+    stage = "Firebase cert()";
+    const credential = cert(serviceAccount);
+    console.info("Firebase Admin stage completed: Firebase cert().");
+
+    stage = "initializeApp()";
     firebaseApp = initializeApp({
-      credential: cert(serviceAccount)
+      credential
     });
-    console.info("Firebase Admin SDK initialization succeeded.");
+    console.info("Firebase Admin stage completed: initializeApp().");
     return firebaseApp;
   } catch (error) {
-    console.error("Firebase Admin SDK initialization failed:", getSafeFirebaseInitErrorDetails(error));
+    console.error("Firebase Admin SDK initialization failed:", {
+      stage,
+      ...getSafeFirebaseInitErrorDetails(error)
+    });
     return null;
   }
 }
