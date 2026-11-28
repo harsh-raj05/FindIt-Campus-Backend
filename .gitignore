@@ -1,2 +1,8 @@
-node_modules
+node_modules/
 .env
+.env.*
+!.env.example
+serviceAccount.json
+service-account.json
+firebase-adminsdk*.json
+*serviceAccount*.json
