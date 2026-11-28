@@ -52,23 +52,23 @@ function createMockFirebase(seedData = {}) {
 
   return {
     sentMessages,
-    adminMock: {
-      auth: () => ({
+    firebaseApp: {},
+    getAuth: () => ({
         async verifyIdToken(token) {
           if (token === "token-claimant") return { uid: "claimant-uid" };
           if (token === "token-owner") return { uid: "owner-uid" };
           if (token === "token-stranger") return { uid: "stranger-uid" };
           throw new Error("Invalid token");
         }
-      }),
-      firestore,
-      messaging: () => ({
+    }),
+    getFirestore: () => firestore(),
+    getMessaging: () => ({
         async send(message) {
           sentMessages.push(message);
           return `msg-${sentMessages.length}`;
         }
-      })
-    }
+    }),
+    FieldValue: firestore.FieldValue
   };
 }
 
@@ -85,8 +85,8 @@ async function withServer(app, fn) {
 }
 
 test("rejects unauthorized requests without or with invalid Bearer token", async () => {
-  const { adminMock } = createMockFirebase();
-  const app = createApp({ getFirebaseAdmin: () => adminMock });
+  const firebase = createMockFirebase();
+  const app = createApp({ ...firebase, getFirebaseAdmin: () => firebase.firebaseApp });
 
   await withServer(app, async (baseUrl) => {
     const missingAuth = await fetch(`${baseUrl}/api/notifications/claim`, {
@@ -109,7 +109,7 @@ test("rejects unauthorized requests without or with invalid Bearer token", async
 });
 
 test("sends NEW_CLAIM notification to item owner and suppresses duplicates", async () => {
-  const { adminMock, sentMessages } = createMockFirebase({
+  const firebase = createMockFirebase({
     claims: {
       c1: { itemId: "item1", claimantId: "claimant-uid", ownerId: "owner-uid", status: "PENDING" }
     },
@@ -120,7 +120,8 @@ test("sends NEW_CLAIM notification to item owner and suppresses duplicates", asy
       "owner-uid": { fcmToken: "owner-fcm-token" }
     }
   });
-  const app = createApp({ getFirebaseAdmin: () => adminMock });
+  const { sentMessages } = firebase;
+  const app = createApp({ ...firebase, getFirebaseAdmin: () => firebase.firebaseApp });
 
   await withServer(app, async (baseUrl) => {
     const res1 = await fetch(`${baseUrl}/api/notifications/claim`, {
@@ -156,7 +157,7 @@ test("sends NEW_CLAIM notification to item owner and suppresses duplicates", asy
 });
 
 test("sends CLAIM_APPROVED and CLAIM_REJECTED to claimant and blocks non-owner", async () => {
-  const { adminMock, sentMessages } = createMockFirebase({
+  const firebase = createMockFirebase({
     claims: {
       cApproved: { itemId: "item1", claimantId: "claimant-uid", ownerId: "owner-uid", status: "APPROVED" },
       cRejected: { itemId: "item1", claimantId: "claimant-uid", ownerId: "owner-uid", status: "REJECTED" }
@@ -168,7 +169,8 @@ test("sends CLAIM_APPROVED and CLAIM_REJECTED to claimant and blocks non-owner",
       "claimant-uid": { fcmToken: "claimant-fcm-token" }
     }
   });
-  const app = createApp({ getFirebaseAdmin: () => adminMock });
+  const { sentMessages } = firebase;
+  const app = createApp({ ...firebase, getFirebaseAdmin: () => firebase.firebaseApp });
 
   await withServer(app, async (baseUrl) => {
     const strangerRes = await fetch(`${baseUrl}/api/notifications/claim`, {
@@ -210,7 +212,7 @@ test("sends CLAIM_APPROVED and CLAIM_REJECTED to claimant and blocks non-owner",
 });
 
 test("handles missing recipient FCM token safely without crashing", async () => {
-  const { adminMock, sentMessages } = createMockFirebase({
+  const firebase = createMockFirebase({
     claims: {
       c1: { itemId: "item1", claimantId: "claimant-uid", ownerId: "owner-uid", status: "PENDING" }
     },
@@ -219,7 +221,8 @@ test("handles missing recipient FCM token safely without crashing", async () => 
     },
     users: {}
   });
-  const app = createApp({ getFirebaseAdmin: () => adminMock });
+  const { sentMessages } = firebase;
+  const app = createApp({ ...firebase, getFirebaseAdmin: () => firebase.firebaseApp });
 
   await withServer(app, async (baseUrl) => {
     const res = await fetch(`${baseUrl}/api/notifications/claim`, {

@@ -3,7 +3,10 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const ImageKit = require("@imagekit/nodejs");
-const admin = require("firebase-admin");
+const { cert, getApps, initializeApp } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
+const { FieldValue, getFirestore } = require("firebase-admin/firestore");
+const { getMessaging } = require("firebase-admin/messaging");
 
 const CLAIM_NOTIFICATION_TEMPLATES = {
   NEW_CLAIM: {
@@ -52,21 +55,20 @@ function loadServiceAccountFromEnv() {
 }
 
 function initFirebaseAdmin() {
-  if (admin.apps.length > 0) {
-    return admin;
-  }
-  const serviceAccount = loadServiceAccountFromEnv();
-  if (!serviceAccount) {
-    console.warn("Firebase Admin credentials not found in environment variables. Claim notifications are disabled until configured.");
-    return null;
+  if (getApps().length > 0) {
+    return getApps()[0];
   }
   try {
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount)
+    const serviceAccount = loadServiceAccountFromEnv();
+    if (!serviceAccount) {
+      console.warn("Firebase Admin credentials not found in environment variables. Claim notifications are disabled until configured.");
+      return null;
+    }
+    return initializeApp({
+      credential: cert(serviceAccount)
     });
-    return admin;
-  } catch (err) {
-    console.error("Failed to initialize Firebase Admin SDK:", err.message);
+  } catch {
+    console.error("Failed to initialize Firebase Admin SDK. Check the Firebase credential configuration.");
     return null;
   }
 }
@@ -83,6 +85,10 @@ function createApp(deps = {}) {
   );
 
   const getFirebaseAdmin = deps.getFirebaseAdmin || (() => initFirebaseAdmin());
+  const firebaseAuth = deps.getAuth || getAuth;
+  const firebaseFirestore = deps.getFirestore || getFirestore;
+  const firebaseMessaging = deps.getMessaging || getMessaging;
+  const firebaseFieldValue = deps.FieldValue || FieldValue;
 
   app.get("/", (req, res) => {
     res.send("FindIt Campus Backend is running!");
@@ -116,7 +122,7 @@ function createApp(deps = {}) {
     }
 
     try {
-      const decodedToken = await firebaseAdmin.auth().verifyIdToken(idToken);
+      const decodedToken = await firebaseAuth(firebaseAdmin).verifyIdToken(idToken);
       req.user = decodedToken;
       req.firebaseAdmin = firebaseAdmin;
       return next();
@@ -127,7 +133,7 @@ function createApp(deps = {}) {
 
   app.post("/api/notifications/claim", verifyFirebaseAuth, async (req, res) => {
     const firebaseAdmin = req.firebaseAdmin;
-    const db = firebaseAdmin.firestore();
+    const db = firebaseFirestore(firebaseAdmin);
     const callerUid = req.user.uid;
     const { claimId, notificationType } = req.body || {};
 
@@ -200,7 +206,7 @@ function createApp(deps = {}) {
 
       const eventId = `${trimmedClaimId}_${notificationType}`;
       const eventRef = db.collection("notification_events").doc(eventId);
-      const serverTimestamp = firebaseAdmin.firestore.FieldValue.serverTimestamp();
+      const serverTimestamp = firebaseFieldValue.serverTimestamp();
 
       try {
         await eventRef.create({
@@ -248,12 +254,12 @@ function createApp(deps = {}) {
       };
 
       try {
-        const messageId = await firebaseAdmin.messaging().send(message);
+        const messageId = await firebaseMessaging(firebaseAdmin).send(message);
         await eventRef.set(
           {
             status: "SENT",
             messageId,
-            sentAt: firebaseAdmin.firestore.FieldValue.serverTimestamp()
+            sentAt: firebaseFieldValue.serverTimestamp()
           },
           { merge: true }
         );
@@ -274,7 +280,7 @@ function createApp(deps = {}) {
             {
               status: "FAILED_INVALID_TOKEN",
               errorCode: errCode,
-              updatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp()
+              updatedAt: firebaseFieldValue.serverTimestamp()
             },
             { merge: true }
           );
