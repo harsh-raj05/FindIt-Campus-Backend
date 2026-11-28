@@ -8,6 +8,8 @@ const { getAuth } = require("firebase-admin/auth");
 const { FieldValue, getFirestore } = require("firebase-admin/firestore");
 const { getMessaging } = require("firebase-admin/messaging");
 
+let firebaseApp = null;
+
 const CLAIM_NOTIFICATION_TEMPLATES = {
   NEW_CLAIM: {
     expectedStatus: "PENDING",
@@ -55,20 +57,35 @@ function loadServiceAccountFromEnv() {
 }
 
 function initFirebaseAdmin() {
-  if (getApps().length > 0) {
-    return getApps()[0];
+  if (firebaseApp) {
+    return firebaseApp;
   }
+
+  const existingApps = getApps();
+  if (existingApps.length > 0) {
+    firebaseApp = existingApps[0];
+    console.info("Firebase Admin SDK initialization succeeded: reusing an existing app.");
+    return firebaseApp;
+  }
+
+  const hasBase64ServiceAccount = Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64);
+  console.info(
+    `Firebase Admin credential check: FIREBASE_SERVICE_ACCOUNT_BASE64 is ${hasBase64ServiceAccount ? "set" : "not set"}.`
+  );
+
   try {
     const serviceAccount = loadServiceAccountFromEnv();
     if (!serviceAccount) {
       console.warn("Firebase Admin credentials not found in environment variables. Claim notifications are disabled until configured.");
       return null;
     }
-    return initializeApp({
+    firebaseApp = initializeApp({
       credential: cert(serviceAccount)
     });
+    console.info("Firebase Admin SDK initialization succeeded.");
+    return firebaseApp;
   } catch {
-    console.error("Failed to initialize Firebase Admin SDK. Check the Firebase credential configuration.");
+    console.error("Firebase Admin SDK initialization failed. Check the Firebase credential configuration.");
     return null;
   }
 }
