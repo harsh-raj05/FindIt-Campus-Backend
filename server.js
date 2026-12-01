@@ -211,13 +211,33 @@ function createApp(deps = {}) {
     }
 
     try {
-      const decodedToken = await firebaseAuth(firebaseAdmin).verifyIdToken(idToken);
+      const decodedToken = await firebaseAuth(firebaseAdmin).verifyIdToken(idToken, true);
       req.user = decodedToken;
       req.firebaseAdmin = firebaseAdmin;
       return next();
     } catch (err) {
-      return res.status(401).json({ error: "Unauthorized: invalid or expired Firebase ID token" });
+      return res.status(401).json({ error: "Unauthorized: invalid, expired, or revoked Firebase ID token" });
     }
+  }
+
+  function verifyAdminAuth(req, res, next) {
+    if (req.user?.admin !== true) {
+      return res.status(403).json({ error: "Forbidden: administrator privileges required" });
+    }
+    return next();
+  }
+
+  async function listAllAuthUsers(authClient) {
+    const users = [];
+    let pageToken;
+    do {
+      const result = await authClient.listUsers(1000, pageToken);
+      if (Array.isArray(result?.users)) {
+        users.push(...result.users);
+      }
+      pageToken = result?.pageToken;
+    } while (pageToken);
+    return users;
   }
 
   app.post("/api/notifications/claim", verifyFirebaseAuth, async (req, res) => {
@@ -393,6 +413,315 @@ function createApp(deps = {}) {
     }
   });
 
+  app.get("/api/admin/overview", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const firebaseAdmin = req.firebaseAdmin;
+    const authClient = firebaseAuth(firebaseAdmin);
+    const db = firebaseFirestore(firebaseAdmin);
+
+    try {
+      const [authUsers, itemsSnap, claimsSnap] = await Promise.all([
+        listAllAuthUsers(authClient),
+        db.collection("items").get(),
+        db.collection("claims").get()
+      ]);
+
+      let totalLostItems = 0;
+      let totalFoundItems = 0;
+      let recoveredItems = 0;
+
+      itemsSnap.forEach((doc) => {
+        const data = doc.data() || {};
+        if (data.type === "LOST") totalLostItems += 1;
+        if (data.type === "FOUND") totalFoundItems += 1;
+        if (data.status === "RECOVERED") recoveredItems += 1;
+      });
+
+      let pendingClaims = 0;
+      claimsSnap.forEach((doc) => {
+        const data = doc.data() || {};
+        if (data.status === "PENDING") pendingClaims += 1;
+      });
+
+      return res.status(200).json({
+        totalUsers: authUsers.length,
+        totalLostItems,
+        totalFoundItems,
+        recoveredItems,
+        pendingClaims
+      });
+    } catch (err) {
+      console.error("Error loading admin overview:", err);
+      return res.status(500).json({ error: "Failed to load admin overview" });
+    }
+  });
+
+  app.get("/api/admin/items", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const db = firebaseFirestore(req.firebaseAdmin);
+    try {
+      const snapshot = await db.collection("items").get();
+      const items = [];
+      snapshot.forEach((doc) => {
+        const data = doc.data() || {};
+        items.push({
+          id: data.id || doc.id,
+          title: data.title || "",
+          description: data.description || "",
+          category: data.category || "OTHER",
+          type: data.type || "LOST",
+          locationName: data.locationName || "",
+          date: data.date || "",
+          status: data.status || "ACTIVE",
+          contactInfo: data.contactInfo || "",
+          imageUrl: data.imageUrl || null,
+          latitude: typeof data.latitude === "number" ? data.latitude : null,
+          longitude: typeof data.longitude === "number" ? data.longitude : null,
+          ownerUid: data.ownerUid || null,
+          updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : 0
+        });
+      });
+
+      items.sort((a, b) => {
+        const dateCmp = String(b.date).localeCompare(String(a.date));
+        return dateCmp !== 0 ? dateCmp : (b.updatedAt || 0) - (a.updatedAt || 0);
+      });
+
+      return res.status(200).json({ items });
+    } catch (err) {
+      console.error("Error listing admin items:", err);
+      return res.status(500).json({ error: "Failed to list items" });
+    }
+  });
+
+  app.delete("/api/admin/items/:itemId", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const db = firebaseFirestore(req.firebaseAdmin);
+    const itemId = String(req.params.itemId || "").trim();
+    if (!itemId) {
+      return res.status(400).json({ error: "Valid itemId is required" });
+    }
+
+    try {
+      const itemRef = db.collection("items").doc(itemId);
+      const itemSnap = await itemRef.get();
+      if (!itemSnap.exists) {
+        return res.status(404).json({ error: "Item not found" });
+      }
+
+      await itemRef.delete();
+
+      const relatedClaimsSnap = await db.collection("claims").where("itemId", "==", itemId).get();
+      const deletePromises = [];
+      relatedClaimsSnap.forEach((claimDoc) => {
+        deletePromises.push(db.collection("claims").doc(claimDoc.id).delete());
+      });
+      await Promise.all(deletePromises);
+
+      return res.status(200).json({
+        deleted: true,
+        itemId,
+        deletedClaimsCount: deletePromises.length
+      });
+    } catch (err) {
+      console.error("Error deleting item as admin:", err);
+      return res.status(500).json({ error: "Failed to delete item" });
+    }
+  });
+
+  app.get("/api/admin/claims", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const db = firebaseFirestore(req.firebaseAdmin);
+    try {
+      const snapshot = await db.collection("claims").get();
+      const claims = [];
+      snapshot.forEach((doc) => {
+        const data = doc.data() || {};
+        claims.push({
+          id: data.id || doc.id,
+          itemId: data.itemId || "",
+          itemTitle: data.itemTitle || "",
+          claimantId: data.claimantId || "",
+          claimantEmail: data.claimantEmail || "",
+          ownerId: data.ownerId || "",
+          colorAnswer: data.colorAnswer || "",
+          brandModelAnswer: data.brandModelAnswer || "",
+          uniqueFeatureAnswer: data.uniqueFeatureAnswer || "",
+          additionalInfoAnswer: data.additionalInfoAnswer || "",
+          status: data.status || "PENDING",
+          submittedAt: typeof data.submittedAt === "number" ? data.submittedAt : 0,
+          updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : 0
+        });
+      });
+
+      claims.sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0));
+      return res.status(200).json({ claims });
+    } catch (err) {
+      console.error("Error listing admin claims:", err);
+      return res.status(500).json({ error: "Failed to list claims" });
+    }
+  });
+
+  app.post("/api/admin/claims/:claimId/reject", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const db = firebaseFirestore(req.firebaseAdmin);
+    const claimId = String(req.params.claimId || "").trim();
+    if (!claimId) {
+      return res.status(400).json({ error: "Valid claimId is required" });
+    }
+
+    try {
+      const claimRef = db.collection("claims").doc(claimId);
+      const claimSnap = await claimRef.get();
+      if (!claimSnap.exists) {
+        return res.status(404).json({ error: "Claim not found" });
+      }
+
+      const claimData = claimSnap.data() || {};
+      if (claimData.status !== "PENDING") {
+        return res.status(409).json({ error: `Cannot reject claim with status ${claimData.status}` });
+      }
+
+      const now = Date.now();
+      await claimRef.set(
+        {
+          status: "REJECTED",
+          reviewedByAdmin: true,
+          adminUid: req.user.uid,
+          updatedAt: now
+        },
+        { merge: true }
+      );
+
+      return res.status(200).json({
+        rejected: true,
+        claimId,
+        status: "REJECTED"
+      });
+    } catch (err) {
+      console.error("Error rejecting claim as admin:", err);
+      return res.status(500).json({ error: "Failed to reject claim" });
+    }
+  });
+
+  app.delete("/api/admin/claims/:claimId", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const db = firebaseFirestore(req.firebaseAdmin);
+    const claimId = String(req.params.claimId || "").trim();
+    if (!claimId) {
+      return res.status(400).json({ error: "Valid claimId is required" });
+    }
+
+    try {
+      const claimRef = db.collection("claims").doc(claimId);
+      const claimSnap = await claimRef.get();
+      if (!claimSnap.exists) {
+        return res.status(404).json({ error: "Claim not found" });
+      }
+
+      await claimRef.delete();
+      return res.status(200).json({
+        deleted: true,
+        claimId
+      });
+    } catch (err) {
+      console.error("Error deleting claim as admin:", err);
+      return res.status(500).json({ error: "Failed to delete claim" });
+    }
+  });
+
+  app.get("/api/admin/users", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const firebaseAdmin = req.firebaseAdmin;
+    const authClient = firebaseAuth(firebaseAdmin);
+    const db = firebaseFirestore(firebaseAdmin);
+
+    try {
+      const [authUsers, usersSnap] = await Promise.all([
+        listAllAuthUsers(authClient),
+        db.collection("users").get()
+      ]);
+
+      const firestoreUsers = new Map();
+      usersSnap.forEach((doc) => {
+        firestoreUsers.set(doc.id, doc.data() || {});
+      });
+
+      const users = authUsers.map((authUser) => {
+        const fsUser = firestoreUsers.get(authUser.uid) || {};
+        return {
+          uid: authUser.uid,
+          email: authUser.email || fsUser.email || "",
+          isAdmin: authUser.customClaims?.admin === true,
+          isDisabled: Boolean(authUser.disabled),
+          createdAt: authUser.metadata?.creationTime || null,
+          lastSignInAt: authUser.metadata?.lastSignInTime || null
+        };
+      });
+
+      users.sort((a, b) => {
+        if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+        return String(a.email).localeCompare(String(b.email));
+      });
+
+      return res.status(200).json({ users });
+    } catch (err) {
+      console.error("Error listing admin users:", err);
+      return res.status(500).json({ error: "Failed to list users" });
+    }
+  });
+
+  app.post("/api/admin/users/:uid/status", verifyFirebaseAuth, verifyAdminAuth, async (req, res) => {
+    const firebaseAdmin = req.firebaseAdmin;
+    const authClient = firebaseAuth(firebaseAdmin);
+    const db = firebaseFirestore(firebaseAdmin);
+    const targetUid = String(req.params.uid || "").trim();
+    const { disabled } = req.body || {};
+
+    if (!targetUid) {
+      return res.status(400).json({ error: "Valid user UID is required" });
+    }
+    if (typeof disabled !== "boolean") {
+      return res.status(400).json({ error: "Boolean 'disabled' flag is required" });
+    }
+    if (targetUid === req.user.uid) {
+      return res.status(400).json({ error: "You cannot disable or modify your own account status" });
+    }
+
+    try {
+      let targetUser;
+      try {
+        targetUser = await authClient.getUser(targetUid);
+      } catch (lookupErr) {
+        if (lookupErr?.code === "auth/user-not-found") {
+          return res.status(404).json({ error: "User not found" });
+        }
+        throw lookupErr;
+      }
+
+      if (targetUser.customClaims?.admin === true) {
+        return res.status(403).json({ error: "Cannot change account status of another administrator" });
+      }
+
+      await authClient.updateUser(targetUid, { disabled });
+      if (disabled) {
+        await authClient.revokeRefreshTokens(targetUid);
+      }
+
+      await db.collection("users").doc(targetUid).set(
+        {
+          uid: targetUid,
+          email: targetUser.email || "",
+          isDisabled: disabled,
+          updatedAt: firebaseFieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+
+      return res.status(200).json({
+        uid: targetUid,
+        disabled,
+        updated: true
+      });
+    } catch (err) {
+      console.error("Error updating user account status:", err);
+      return res.status(500).json({ error: "Failed to update user account status" });
+    }
+  });
+
   return app;
 }
 
@@ -407,5 +736,7 @@ if (require.main === module) {
 
 module.exports = {
   createApp,
+  initFirebaseAdmin,
   CLAIM_NOTIFICATION_TEMPLATES
 };
+
